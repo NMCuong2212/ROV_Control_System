@@ -22,9 +22,9 @@ def main():
     icm = EKF_ICM(spi_bus=0, spi_dev=3)
     icm.initialize()
     icm.calibrate_gyro()
-    #icm.calibrate_mag()
+    # icm.calibrate_mag()
     icm.ekf_filter.mag = True
-    icm.ekf_filter.frequency = 1000
+    # icm.ekf_filter.frequency = 1000
     print("✅ IMU initialized")
     print("WHO_AM_I:", hex(icm.whoami()))
 
@@ -56,7 +56,7 @@ def main():
                 q=q,
                 gyr=gyr_data,
                 acc=acc_data,
-                mag=mag_data   #mag có vấn đè??
+                mag=mag_data   #mag 
             )
         except Exception as e:
             print(f"⚠️ EKF update error: {e}")

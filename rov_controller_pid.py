@@ -20,6 +20,7 @@ from MMC5983 import MMC5983
 from ICM20602 import ICM20602
 from collections import deque
 from ADC import ADS1115
+from EKF_ICM import EKF_ICM
 
 #control codes sent from GCS via Manual Control Packet
 LIGHT_SWITCH = 0x01
@@ -47,7 +48,7 @@ GRIPPER_ADDR = 14
 GRIPPER_PWM_CLOSE = 1200
 GRIPPER_PWM_OPEN = 1700
 
-Kp, Ki, Kd = 1.5, 2.1, 0.7
+Kp, Ki, Kd = 2.5, 1, 0.7
 Kpz, Kiz, Kdz = 2.0, 1.0, 0.5
 
 hold_heading = False
@@ -111,10 +112,24 @@ masterout_imu = None
 masterout_att = None
 
 #sensors for heading calculation
-imu = ICM20602(spi_bus=0, spi_dev=3)
-imu.initialize()
-mmc = MMC5983(spi_bus=0, spi_dev=0)
-mmc.reset()
+#for old heading 
+#imu = ICM20602(spi_bus=0, spi_dev=3)
+#imu.initialize()
+#mmc = MMC5983(spi_bus=0, spi_dev=0)
+#mmc.reset()
+
+#EKF heading (Cuong)
+icm = EKF_ICM(spi_bus=0, spi_dev=3)
+icm.initialize()
+icm.calibrate_gyro()
+#icm.calibrate_mag()
+icm.ekf_filter.mag = True
+icm.ekf_filter.frequency = 1000
+print("✅ IMU initialized")
+print("WHO_AM_I:", hex(icm.whoami()))
+
+icm_q = np.array([1.0, 0.0, 0.0, 0.0])
+last_icm_time = time.perf_counter()
 
 batt = ADS1115()
 
@@ -316,8 +331,95 @@ def set_light_status():
     else:
         thruster_controller.channel_set_pwm(LIGHT_I2C_ADDR, LIGHT_OFF_POWER)
 
-def heading_reader():
-    global latest_yaw, exit_flag, latest_pitch, latest_roll    
+def icm_normalize(v):
+    norm = np.linalg.norm(v)
+    return v / norm if norm > 1e-6 else v
+
+def heading_reader_ekf():
+    global latest_yaw, exit_flag, latest_pitch, latest_roll, last_icm_time, icm_q 
+
+    accel, gyro = icm.read_accel_gyro()
+    mag = icm.read_mag()
+    ax, ay, az = accel
+    gx, gy, gz = gyro
+    mx, my, mz = mag
+
+    acc_data = np.array([ay, ax, -az], dtype=np.float64)
+    gyr_data = np.array([gy, gx, -gz], dtype=np.float64)
+    mag_data = np.array([my, mx, -mz], dtype=np.float64)
+
+    acc_data = icm_normalize(acc_data)
+    mag_data = icm_normalize(mag_data)
+
+    now = time.perf_counter()
+    dt = now - last_icm_time
+    last_icm_time = now
+    icm.ekf_filter.Dt = dt
+
+    try:
+        icm_q = icm.ekf_filter.update(
+            q=icm_q,
+            gyr=gyr_data,
+            acc=acc_data,
+            mag=mag_data   #mag có vấn đè??
+        )
+    except Exception as e:
+        print(f"⚠️ EKF update error: {e}")
+
+    if icm_q is not None:
+        pitch, roll, yaw = icm.quaternion_to_euler_NED(icm_q)
+
+    pitch0, roll0 = icm.compute_pitch_roll(ax, ay, ax)
+
+    try:
+        while not exit_flag:
+            accel, gyro = icm.read_accel_gyro()
+            mag = icm.read_mag()
+            ax, ay, az = accel
+            gx, gy, gz = gyro
+            mx, my, mz = mag
+
+        
+            acc_data = np.array([ay, ax, -az], dtype=np.float64)
+            gyr_data = np.array([gy, gx, -gz], dtype=np.float64)
+            mag_data = np.array([my, mx, -mz], dtype=np.float64)
+
+            acc_data = icm_normalize(acc_data)
+            mag_data = icm_normalize(mag_data)
+
+            now = time.perf_counter()
+            dt = now - last_icm_time
+            last_icm_time = now
+            icm.ekf_filter.Dt = dt
+
+            try:
+                icm_q = icm.ekf_filter.update(
+                    q=icm_q,
+                    gyr=gyr_data,
+                    acc=acc_data,
+                    mag=mag_data   #mag có vấn đè??
+                )
+            except Exception as e:
+                print(f"⚠️ EKF update error: {e}")
+                continue
+
+            if icm_q is not None:
+                pitch, roll, yaw = icm.quaternion_to_euler_NED(icm_q)
+                pitch, roll = icm.compute_pitch_roll(ax, ay, ax)
+                print(f"Pitch: {math.degrees(pitch-pitch0):6.2f}° | "
+                    f"Roll: {math.degrees(roll-roll0):6.2f}° | "
+                    f"Yaw: {math.degrees(yaw):6.2f}°")
+            else:
+                print("⚠️ EKF update failed")
+       
+            latest_pitch = (pitch - pitch0)
+            latest_roll = (roll - roll0)
+            latest_yaw = (-yaw)
+    except KeyboardInterrupt:
+        print("⛔ Lỗi đọc heading hoặc Kết thúc.")
+
+""" def heading_reader():
+    global exit_flag, latest_yaw, latest_pitch, latest_roll    
     try:
         while not exit_flag:
             accel, gyro = imu.read_accel_gyro()
@@ -348,7 +450,7 @@ def heading_reader():
         print("⛔ Lỗi đọc heading hoặc Kết thúc.")
     finally:
         mmc.close()
-        imu.close()
+        imu.close() """
 
 def depth_reader():
     global latest_depth, exit_flag
@@ -616,7 +718,7 @@ def send_attitude():
 start_time = time.time()
 
 threading.Thread(target=depth_reader, daemon=True).start()
-threading.Thread(target=heading_reader, daemon=True).start()
+threading.Thread(target=heading_reader_ekf, daemon=True).start()
 
 #init the thruster controller
 init_thruster()
@@ -627,14 +729,14 @@ ping_thread.start()
 control_thread = threading.Thread(target=control_loop)
 control_thread.start()
 
-# Tune heading (yaw) – giữ tại góc hiện tại
+# # Tune heading (yaw) – giữ tại góc hiện tại
 # res_h = auto_tune_pid("heading",
-#                       relay_amplitude=0.95,
-#                       hysteresis=0.03,
-#                       tune_time=20.0,
-#                       clamp=0.95,
-#                       rule="zn_pid",
-#                       apply_result=True)
+#                        relay_amplitude=0.95,
+#                        hysteresis=0.03,
+#                        tune_time=20.0,
+#                        clamp=0.95,
+#                        rule="zn_pid",
+#                        apply_result=True)
 
 try:
     while True:

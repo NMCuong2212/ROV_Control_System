@@ -126,11 +126,16 @@ class EKF_ICM:
                 mag_corrected = mag_raw
 
             # # Chuẩn hóa vector từ trường
-            # mag_norm = mag_corrected / np.linalg.norm(mag_corrected)
-            # return mag_norm
-            return mag_raw
+            mag_norm = mag_corrected / np.linalg.norm(mag_corrected)
+            return mag_norm
+            # return mag_raw
         else:
             return np.array([0.0, 0.0, 0.0])
+        
+    def compute_pitch_roll(self, ax, ay, az):
+        pitch = math.atan2(-ax, math.sqrt(ay**2 + az**2)) * 180.0 / math.pi
+        roll = math.atan2(ay, az) * 180.0 / math.pi
+        return pitch, roll    
 
     
     def quaternion_to_euler_ENU(self, q):
@@ -145,7 +150,7 @@ class EKF_ICM:
         return np.array([w, y, x, -z])
 
     def quaternion_to_euler_NED(self, q):
-       w, x, y, z = self.quat_ENU_to_NED(q)
+       w, x, y, z = q
     # Roll (x-axis)
        roll = math.atan2(2*(w*x + y*z), w*w - x*x - y*y + z*z)
     # Pitch (y-axis)
