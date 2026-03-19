@@ -42,11 +42,10 @@ def main():
 
             icm.madgwick_filter.Dt = dt
             #mag_data = icm.get_normalized_mag()
-            q = icm.madgwick_filter.updateMARG(
+            q = icm.madgwick_filter.updateICM(
                 q=q,
                 acc=acc_data,
-                gyr=gyr_data,
-                mag=mag_data
+                gyr=gyr_data
             )
             if q is not None:
                 roll, pitch, yaw = icm.quaternion_to_euler(q)

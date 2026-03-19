@@ -22,14 +22,21 @@ def main():
     icm = EKF_ICM(spi_bus=0, spi_dev=3)
     icm.initialize()
     icm.calibrate_gyro()
-    # icm.calibrate_mag()
+    icm.calibrate_mag()
     icm.ekf_filter.mag = True
-    # icm.ekf_filter.frequency = 1000
+    icm.ekf_filter.frequency = 1000
+
+    icm2 = EKF_ICM(spi_bus=0, spi_dev=3)
+    icm2.initialize()
+    icm2.calibrate_gyro()
+    icm2.ekf_filter.frequency = 1000
+
     print("✅ IMU initialized")
     print("WHO_AM_I:", hex(icm.whoami()))
 
-    q = np.array([1.0, 0.0, 0.0, 0.0])
-    last_time = time.perf_counter()
+    icm_q = np.array([1.0, 0.0, 0.0, 0.0])
+    icm_q2 = np.array([1.0, 0.0, 0.0, 0.0])
+    last_icm_time = time.perf_counter()
 
     while True:
         accel, gyro = icm.read_accel_gyro()
@@ -38,7 +45,7 @@ def main():
         gx, gy, gz = gyro
         mx, my, mz = mag
 
-       
+
         acc_data = np.array([ay, ax, -az], dtype=np.float64)
         gyr_data = np.array([gy, gx, -gz], dtype=np.float64)
         mag_data = np.array([my, mx, -mz], dtype=np.float64)
@@ -46,26 +53,41 @@ def main():
         acc_data = normalize(acc_data)
         mag_data = normalize(mag_data)
 
+        #pitch_spi,roll_spi = icm.compute_pitch_roll(ax,ay,az)
+        #print(f"Pitch_spi: {math.degrees(pitch_spi):6.2f}   | "
+        #          f"Roll_spi: {math.degrees(roll_spi):6.2f}   | ")
+
         now = time.perf_counter()
-        dt = now - last_time
-        last_time = now
+        dt = now - last_icm_time
+        last_icm_time = now
         icm.ekf_filter.Dt = dt
 
         try:
-            q = icm.ekf_filter.update(
-                q=q,
+            icm_q = icm.ekf_filter.update(
+                q=icm_q,
                 gyr=gyr_data,
                 acc=acc_data,
-                mag=mag_data   #mag 
+                mag=mag_data   #mag có vấn đè??
             )
         except Exception as e:
             print(f"⚠️ EKF update error: {e}")
             continue
 
-        if q is not None:
-            pitch, roll, yaw = icm.quaternion_to_euler_NED(q)
-            print(f"Pitch: {math.degrees(pitch):6.2f}° | "
-                  f"Roll: {math.degrees(roll):6.2f}° | "
+        try:
+            icm_q2 = icm2.ekf_filter.update(
+                q=icm_q2,
+                gyr=gyr_data,
+                acc=acc_data
+            )
+        except Exception as e:
+            print(f"flase icm2: {e}")
+            continue
+
+        if icm_q is not None:
+            pitch, roll, yaw = icm.quaternion_to_euler_NED(icm_q)
+            pitch2, roll2, yaw_temp = icm2.quaternion_to_euler_NED(icm_q2)
+            print(f"Pitch: {math.degrees(pitch2):6.2f}° | "
+                  f"Roll: {math.degrees(roll2):6.2f}° | "
                   f"Yaw: {math.degrees(yaw):6.2f}°")
         else:
             print("⚠️ EKF update failed")

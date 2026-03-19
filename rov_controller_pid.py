@@ -14,7 +14,7 @@ import tty
 import select
 import math
 import re
-import ms5837 
+import ms5837
 from pca9685 import PCA9685
 from MMC5983 import MMC5983
 from ICM20602 import ICM20602
@@ -22,6 +22,7 @@ from collections import deque
 from ADC import ADS1115
 from EKF_ICM import EKF_ICM
 
+from Si7021 import Si7021
 #control codes sent from GCS via Manual Control Packet
 LIGHT_SWITCH = 0x01
 GAIN_INCREASE = 0x02
@@ -32,7 +33,7 @@ LIGHT_INCREASE = 0x20
 LIGHT_DECREASE = 0x40
 TILT_CENTER = 0x80
 GRIPPER_OPEN = 0x100
-GRIPPER_CLOSE = 0x200 
+GRIPPER_CLOSE = 0x200
 
 Light_Status = 1
 Camera_Tilt = 0
@@ -60,6 +61,10 @@ latest_yaw = 0.0
 latest_roll = 0.0
 latest_depth = 0.0
 
+#Nhiet do  , do am
+temp = 0.0
+humid = 0.0
+
 desired_yaw = 0.0
 desired_depth = 0.0
 
@@ -84,7 +89,7 @@ tune_start_time = 0
 tune_output_axis = 3
 
 #BEGIN THRUSTER CONTROLLER
-thruster_controller = PCA9685(2, use_extclk=True) 
+thruster_controller = PCA9685(2, use_extclk=True)
 # Mixing matrix 6x4
 SQRT2_2 = 0.7071
 mixing_matrix = np.array([
@@ -112,7 +117,7 @@ masterout_imu = None
 masterout_att = None
 
 #sensors for heading calculation
-#for old heading 
+#for old heading
 #imu = ICM20602(spi_bus=0, spi_dev=3)
 #imu.initialize()
 #mmc = MMC5983(spi_bus=0, spi_dev=0)
@@ -130,6 +135,16 @@ print("WHO_AM_I:", hex(icm.whoami()))
 
 icm_q = np.array([1.0, 0.0, 0.0, 0.0])
 last_icm_time = time.perf_counter()
+
+#ICM2
+icm2 = EKF_ICM(spi_bus=0, spi_dev=3)
+icm2.initialize()
+icm2.calibrate_gyro()
+icm2.ekf_filter.frequency = 1000
+
+icm_q2 = np.array([1.0, 0.0, 0.0, 0.0])
+#Si7021 Init:
+temp_humid = Si7021(port='/dev/ttyHS3')
 
 batt = ADS1115()
 
@@ -334,9 +349,23 @@ def set_light_status():
 def icm_normalize(v):
     norm = np.linalg.norm(v)
     return v / norm if norm > 1e-6 else v
+#Ham doc Temp, humid uart
+def temp_humid_reader():
+    global temp, humid , temp_humid
+
+    try:
+        while True:
+            current_data = temp_humid.get_latest_data()
+            if current_data:
+                temp, humid = current_data
+                print(f"Temp: {temp} , Humid: {humid}")
+            time.sleep(0.01)
+    except KeyboardInterrupt:
+        temp_humid.close()
+
 
 def heading_reader_ekf():
-    global latest_yaw, exit_flag, latest_pitch, latest_roll, last_icm_time, icm_q 
+    global latest_yaw, exit_flag, latest_pitch, latest_roll, last_icm_time, icm_q , icm_q2
 
     accel, gyro = icm.read_accel_gyro()
     mag = icm.read_mag()
@@ -379,7 +408,7 @@ def heading_reader_ekf():
             gx, gy, gz = gyro
             mx, my, mz = mag
 
-        
+
             acc_data = np.array([ay, ax, -az], dtype=np.float64)
             gyr_data = np.array([gy, gx, -gz], dtype=np.float64)
             mag_data = np.array([my, mx, -mz], dtype=np.float64)
@@ -403,23 +432,36 @@ def heading_reader_ekf():
                 print(f"⚠️ EKF update error: {e}")
                 continue
 
+            try:
+                icm_q2 = icm2.ekf_filter.update(
+                    q=icm_q2,
+                    gyr=gyr_data,
+                    acc=acc_data
+                 )
+            except Exception as e:
+                print(f"flase icm2: {e}")
+                continue
+
             if icm_q is not None:
                 pitch, roll, yaw = icm.quaternion_to_euler_NED(icm_q)
-                pitch, roll = icm.compute_pitch_roll(ax, ay, ax)
+                #pitch, roll = icm.compute_pitch_roll(ax, ay, ax)
+                pitch2, roll2, yaw_temp = icm2.quaternion_to_euler_NED(icm_q2)
                 print(f"Pitch: {math.degrees(pitch-pitch0):6.2f}° | "
                     f"Roll: {math.degrees(roll-roll0):6.2f}° | "
                     f"Yaw: {math.degrees(yaw):6.2f}°")
             else:
                 print("⚠️ EKF update failed")
-       
-            latest_pitch = (pitch - pitch0)
-            latest_roll = (roll - roll0)
+
+            #latest_pitch = (pitch - pitch0)
+            #latest_roll = (roll - roll0)
+            latest_pitch = pitch2
+            latest_roll = roll2
             latest_yaw = (-yaw)
     except KeyboardInterrupt:
         print("⛔ Lỗi đọc heading hoặc Kết thúc.")
 
 """ def heading_reader():
-    global exit_flag, latest_yaw, latest_pitch, latest_roll    
+    global exit_flag, latest_yaw, latest_pitch, latest_roll
     try:
         while not exit_flag:
             accel, gyro = imu.read_accel_gyro()
@@ -487,13 +529,13 @@ def send_thrust_pwm(thrusts):
 
 def control_loop():
     global prev_x, prev_y, prev_z, prev_r, Light_Status, Camera_Tilt, ESC_GAIN, LightPower
-    
+
     #IP v4 only
     masterin = mavutil.mavlink_connection('udpin:0.0.0.0:16001')
 
     #IP v6 and v4 (dual-stack)
     #masterin = mavutil.mavlink_connection('udpin:[::]:16001')
-    
+
     while True:
         msg = masterin.recv_match(blocking=True)
         if msg is not None and msg.get_type() != 'BAD_DATA':
@@ -521,7 +563,7 @@ def control_loop():
                     Camera_Tilt = Camera_Tilt - 1
                     if Camera_Tilt < -45:
                         Camera_Tilt = -45
-                    set_camera_tilt()                    
+                    set_camera_tilt()
                 if msg.buttons & TILT_CENTER != 0:
                     Camera_Tilt = 0
                     set_camera_tilt()
@@ -543,29 +585,29 @@ def control_loop():
             else:
                 print("Unknown message type: " + msg.get_type())
         elif msg is None:
-            time.sleep(0.2) 
-         
+            time.sleep(0.2)
+
 def process_command(button_code):
     global Thruster_Arm, hold_heading, hold_depth, exit_flag, latest_yaw, latest_depth, desired_yaw, desired_depth, integral, last_error, integral_z, last_error_z, last_time
-    if (button_code == 4):      #X - depth hold 
-        Thruster_Arm = 1     
+    if (button_code == 4):      #X - depth hold
+        Thruster_Arm = 1
         desired_depth = latest_depth
         hold_depth = True
         print(f"🔒 Hold depth at {desired_depth:.2f} m")
     elif (button_code == 2):    #B - manual
-        Thruster_Arm = 1     
+        Thruster_Arm = 1
         hold_heading = False
         hold_depth = False
         print(f"🔓 Manual mode")
     elif (button_code == 1):    #Y - stabilize or heading hold
-        Thruster_Arm = 1     
+        Thruster_Arm = 1
         desired_yaw = latest_yaw
         hold_heading = True
         print(f"🔒 Hold heading at {math.degrees(desired_yaw):.1f}°")
-#    elif (button_code == 0):    # DISARM (controller moi) 
-#        Thruster_Arm = 0  
+#    elif (button_code == 0):    # DISARM (controller moi)
+#        Thruster_Arm = 0
 #        hold_heading = False
-#        hold_depth = False     
+#        hold_depth = False
 
 def init_thruster():
     thruster_controller.set_pwm_frequency(50)
@@ -633,13 +675,13 @@ def ping_server():
             masterout_imu.close()
             masterout_att.close()
 
-        masterout_hbt = mavutil.mavlink_connection('udpout:' + addr + ':16001') 
+        masterout_hbt = mavutil.mavlink_connection('udpout:' + addr + ':16001')
         masterout_sta = mavutil.mavlink_connection('udpout:' + addr + ':16002')
         masterout_pos = mavutil.mavlink_connection('udpout:' + addr + ':16003')
         masterout_imu = mavutil.mavlink_connection('udpout:' + addr + ':16004')
         masterout_att = mavutil.mavlink_connection('udpout:' + addr + ':16005')
         print("Connected to client at:", addr)
-        
+
 def send_heartbeat():
     try:
         hbt_msg = mavlink2.MAVLink_heartbeat_message(
@@ -671,12 +713,12 @@ def send_sys_status():
             errors_count3=0,
             errors_count4=0
         )
-        masterout_sta.mav.send(sys_status_msg) 
+        masterout_sta.mav.send(sys_status_msg)
     except Exception as e:
         print("Error sending sys status:", e)
 
 def send_global_position():
-    try:    
+    try:
         global_position_msg = mavlink2.MAVLink_global_position_int_message(
             time_boot_ms=int((time.time() - start_time) * 1000),
             lat=int(21.0285 * 1e7),      # Replace with your lat
@@ -693,7 +735,7 @@ def send_global_position():
         print("Error sending global position:", e)
 
 def send_attitude():
-    try:    
+    try:
         raw_i = batt.read_raw(ADS1115.MUX_AIN2)  # chưa hiệu chỉnh dòng
         raw_v = batt.read_raw(ADS1115.MUX_AIN3)  # điện áp pin (đã calibrate)
 
@@ -707,7 +749,7 @@ def send_attitude():
             roll=latest_roll,
             pitch=latest_pitch,
             yaw=latest_yaw,
-            rollspeed=raw_i, 
+            rollspeed=raw_i,
             pitchspeed=soc,
             yawspeed=latest_depth
         )
@@ -719,6 +761,7 @@ start_time = time.time()
 
 threading.Thread(target=depth_reader, daemon=True).start()
 threading.Thread(target=heading_reader_ekf, daemon=True).start()
+threading.Thread(target=temp_humid_reader, daemon=True).start()
 
 #init the thruster controller
 init_thruster()
